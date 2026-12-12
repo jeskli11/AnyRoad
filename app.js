@@ -129,7 +129,7 @@ function initMap() {
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
   }).addTo(map);
   L.control.attribution({ position: "bottomleft" }).addTo(map);
-  const roadsRenderer = L.canvas({ padding: 0.5 });
+  const roadsRenderer = L.canvas({ padding: 0.5, tolerance: 6 });
   roadsLayer = L.geoJSON(null, {
     renderer: roadsRenderer,
     style: roadStyle,
