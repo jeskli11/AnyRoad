@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101512">
+    <meta name="description" content="Plan a real-world route and get ready to ride it indoors with AnyRoad.">
+    <title>AnyRoad — Ride your roads</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <link rel="stylesheet" href="styles.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="wordmark" href="#" aria-label="AnyRoad home">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <span>anyroad<span class="wordmark-period">.</span></span>
+        </a>
+        <div class="topbar-center">
+          <span class="eyebrow">INDOOR CYCLING, YOUR WAY</span>
+        </div>
+        <button class="profile-button" type="button" aria-label="Profile">JD</button>
+      </header>
+
+      <section class="workspace" aria-label="Route planner">
+        <aside class="sidebar">
+          <div class="sidebar-heading">
+            <div>
+              <p class="eyebrow">BUILD YOUR WORLD</p>
+              <h1>Choose your roads.</h1>
+              <p class="intro">Select roads on OpenStreetMap and let AnyRoad connect the chosen stretches.</p>
+            </div>
+          </div>
+
+          <div class="section-label">
+            <span>ROUTE TYPE</span>
+            <span class="optional">PICK ONE</span>
+          </div>
+          <div class="mode-switch" role="group" aria-label="Route type">
+            <button class="mode-button" data-mode="loop" type="button" aria-pressed="false">
+              <span class="mode-icon" aria-hidden="true">↻</span>
+              <span><strong>Loop</strong><small>Build a closed circuit</small></span>
+            </button>
+            <button class="mode-button is-active" data-mode="open" type="button" aria-pressed="true">
+              <span class="mode-icon" aria-hidden="true">⌁</span>
+              <span><strong>Ride network</strong><small>Free route with junction branches</small></span>
+            </button>
+          </div>
+
+          <div class="section-label route-label">
+            <span>OPENSTREETMAP ROADS</span>
+            <button class="text-button" type="button" id="load-roads">LOAD IN VIEW <span aria-hidden="true">↓</span></button>
+          </div>
+          <p class="road-status" id="road-status" role="status" aria-live="polite">Move to an area and load its roads. Start near Liberec, Czechia.</p>
+          <p class="data-disclosure">This preview sends map bounds to public OSM/Overpass services and route samples to ČÚZK and Copernicus elevation data. Don’t use private routes here.</p>
+          <div class="selection-actions">
+            <button class="small-button" id="undo-segment" type="button" disabled>UNDO LAST</button>
+            <button class="small-button" id="clear-route" type="button" disabled>CLEAR SELECTION</button>
+          </div>
+          <div class="selection-stats">
+            <span><strong id="selected-road-count">0</strong> road segments</span>
+            <span><strong id="selected-node-count">0</strong> junctions</span>
+          </div>
+          <div class="elevation-card" id="elevation-card" aria-live="polite">
+            <div class="elevation-card-heading"><span class="elevation-status-dot" aria-hidden="true"></span><strong id="elevation-title">ELEVATION NOT LOADED</strong></div>
+            <p id="elevation-message">Select roads to estimate their elevation. Lower-resolution data may misrepresent road gradients.</p>
+            <button class="text-button coverage-button" id="request-elevation" type="button" disabled>PREPARE HIGH-RES DATA REQUEST <span aria-hidden="true">↗</span></button>
+          </div>
+          <button class="export-route-button" id="export-route" type="button" disabled>EXPORT ROUTE DATA <span aria-hidden="true">↓</span></button>
+
+          <div class="sidebar-bottom">
+            <div class="device-card">
+              <div class="device-card-heading">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span>RIDE DEVICE</span>
+                <span class="preview-tag">PREVIEW</span>
+              </div>
+              <div class="device-item"><span class="device-icon" aria-hidden="true">⌁</span><span>Smart trainer</span><span class="device-status">Not connected</span></div>
+              <div class="device-item"><span class="device-icon heart" aria-hidden="true">♡</span><span>Heart rate</span><span class="device-status">Optional</span></div>
+              <button class="connect-button" id="connect-devices" type="button">Pair on ride device <span aria-hidden="true">→</span></button>
+            </div>
+            <p class="footnote">Pair sensors in the app running on your ride device. This web planner does not connect to hardware.</p>
+          </div>
+        </aside>
+
+        <section class="map-stage open-mode" aria-label="Interactive road map">
+          <div id="map" role="application" aria-label="OpenStreetMap. Pan and zoom, then load road segments in the visible area. Load more views to extend a route without clearing the selection."></div>
+          <div class="map-top-controls">
+            <div class="location-pill"><span aria-hidden="true">⌖</span> <span id="map-location">Liberec, Czechia</span><span class="location-divider"></span><span class="map-style">OPENSTREETMAP</span></div>
+            <button class="icon-button" id="recenter-map" type="button" aria-label="Recenter map">◎</button>
+          </div>
+
+          <div class="map-caption"><span class="map-legend"></span><span id="map-caption-text">SELECT CONNECTED ROADS</span><span class="caption-separator">·</span><span>LIVE OPENSTREETMAP</span></div>
+
+          <div class="route-summary">
+            <div class="summary-topline"><span class="route-category" id="summary-category">CONNECTED ROAD NETWORK</span><span class="elevation-glyph" aria-hidden="true">⌁</span></div>
+            <h2 id="summary-name">Your route</h2>
+            <p id="summary-description">Load roads, select route anchors, and AnyRoad will join them along the shortest loaded path.</p>
+            <div class="summary-stats">
+              <div><strong id="summary-distance">0.0</strong><span>KM</span></div>
+              <i></i>
+              <div><strong id="summary-elevation">—</strong><span>M ASCENT</span></div>
+              <i></i>
+              <div><strong id="summary-segments">0</strong><span>ROADS</span></div>
+            </div>
+          </div>
+
+          <div class="map-hint" id="map-hint" hidden><span class="hint-icon">↗</span><span>Load roads; click route anchors and the shortest connector is added automatically</span></div>
+          <div class="open-ride-hint" id="open-ride-hint"><span class="hint-pulse"></span>NETWORK <span>Click any loaded road to auto-connect the shortest path</span></div>
+        </section>
+
+        <footer class="ride-bar">
+          <div class="ride-bar-context"><span class="context-icon" aria-hidden="true">⌖</span><div><strong id="bar-route-name">No roads selected</strong><span id="bar-route-detail">Northern Bohemia, Czechia <span class="detail-dot">·</span> OSM data</span></div></div>
+          <div class="ready-state"><span class="ready-indicator"></span><span id="ride-status">SELECT CONNECTED ROADS</span></div>
+          <button class="start-button" id="export-route-footer" type="button" disabled>EXPORT ROUTE <span aria-hidden="true">↓</span></button>
+        </footer>
+      </section>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>
