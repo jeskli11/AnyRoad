@@ -86,7 +86,7 @@ let map;
 let roadsLayer;
 let selectedRoadsLayer;
 let junctionLayer;
-let currentMode = "loop";
+let currentMode = "open";
 let roadFeatures = [];
 let roadFeaturesById = new Map();
 let roadLayersById = new Map();

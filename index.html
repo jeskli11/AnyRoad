@@ -40,13 +40,13 @@
             <span class="optional">PICK ONE</span>
           </div>
           <div class="mode-switch" role="group" aria-label="Route type">
-            <button class="mode-button is-active" data-mode="loop" type="button" aria-pressed="true">
+            <button class="mode-button" data-mode="loop" type="button" aria-pressed="false">
               <span class="mode-icon" aria-hidden="true">↻</span>
               <span><strong>Loop</strong><small>Build a closed circuit</small></span>
             </button>
-            <button class="mode-button" data-mode="open" type="button" aria-pressed="false">
+            <button class="mode-button is-active" data-mode="open" type="button" aria-pressed="true">
               <span class="mode-icon" aria-hidden="true">⌁</span>
-              <span><strong>Ride network</strong><small>Keep junction choices</small></span>
+              <span><strong>Ride network</strong><small>Free route with junction branches</small></span>
             </button>
           </div>
 
@@ -86,7 +86,7 @@
           </div>
         </aside>
 
-        <section class="map-stage" aria-label="Interactive road map">
+        <section class="map-stage open-mode" aria-label="Interactive road map">
           <div id="map" role="application" aria-label="OpenStreetMap. Pan and zoom, then load road segments in the visible area. Load more views to extend a route without clearing the selection."></div>
           <div class="map-top-controls">
             <div class="location-pill"><span aria-hidden="true">⌖</span> <span id="map-location">Liberec, Czechia</span><span class="location-divider"></span><span class="map-style">OPENSTREETMAP</span></div>
@@ -108,8 +108,8 @@
             </div>
           </div>
 
-          <div class="map-hint" id="map-hint"><span class="hint-icon">↗</span><span>Load roads; click route anchors and the shortest connector is added automatically</span></div>
-          <div class="open-ride-hint" id="open-ride-hint" hidden><span class="hint-pulse"></span>NETWORK <span>Click any loaded road to auto-connect the shortest path</span></div>
+          <div class="map-hint" id="map-hint" hidden><span class="hint-icon">↗</span><span>Load roads; click route anchors and the shortest connector is added automatically</span></div>
+          <div class="open-ride-hint" id="open-ride-hint"><span class="hint-pulse"></span>NETWORK <span>Click any loaded road to auto-connect the shortest path</span></div>
         </section>
 
         <footer class="ride-bar">
