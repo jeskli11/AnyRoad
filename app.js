@@ -5,10 +5,12 @@ const MAX_ROAD_SEGMENTS = 12000;
 const MAX_LOADED_ROAD_SEGMENTS = 24000;
 const MAX_SELECTED_SEGMENTS = 500;
 const MAX_ELEVATION_SAMPLES = 500;
-const ELEVATION_SPACING_METERS = 100;
+const MAX_GLO30_TILES_CACHED = 8;
+const ELEVATION_SPACING_METERS = 50;
 const DMR5G_SPACING_METERS = 50;
 const ELEVATION_API = "https://api.open-meteo.com/v1/elevation";
 const DMR5G_IDENTIFY_API = "https://ags.cuzk.gov.cz/arcgis2/rest/services/dmr5g/ImageServer/identify";
+const GLO30_TILE_API = "/api/glo30/";
 const DMR5G_BATCH_SIZE = 50;
 const DMR5G_COVERAGE_BOUNDS = { south: 48.4, west: 11.8, north: 51.2, east: 19.1 };
 const ELEVATION_SOURCES = {
@@ -22,6 +24,17 @@ const ELEVATION_SOURCES = {
     license: "CC BY 4.0",
     attribution: "© ČÚZK",
     dataVintage: "Laser survey 2009-2013; no fixed update cycle"
+  },
+  glo30: {
+    provider: "Copernicus Programme",
+    dataset: "Copernicus DEM GLO-30 Public",
+    service: GLO30_TILE_API,
+    sourceUrl: "https://copernicus-dem-30m.s3.amazonaws.com/readme.html",
+    resolutionMeters: 30,
+    verticalDatum: "EGM2008",
+    attribution: "Copernicus Programme",
+    license: "Copernicus DEM license",
+    dataVintage: "2021 release; public tile coverage is incomplete"
   },
   glo90: {
     provider: "Open-Meteo Elevation API",
@@ -88,6 +101,7 @@ let roadSourceSnapshots = [];
 let elevationAbortController = null;
 let elevationTimer = null;
 let elevationCache = new Map();
+let glo30TileCache = new Map();
 let elevationReport = null;
 let toastTimeout;
 
@@ -409,11 +423,15 @@ function isClosedLoop() {
   return [...degrees.values()].every((degree) => degree === 2);
 }
 
-function canAddRoadSegment(feature) {
-  const tags = feature.properties.tags;
+function isRoadAccessibleByBicycle(feature) {
+  const tags = feature.properties.tags || {};
   const access = (tags.access || "").toLowerCase();
   const bicycle = (tags.bicycle || "").toLowerCase();
-  if (access === "private" || access === "no" || bicycle === "private" || bicycle === "no") {
+  return access !== "private" && access !== "no" && bicycle !== "private" && bicycle !== "no";
+}
+
+function canAddRoadSegment(feature) {
+  if (!isRoadAccessibleByBicycle(feature)) {
     showToast("OpenStreetMap marks this segment as private or not accessible by bicycle.");
     return false;
   }
@@ -447,15 +465,144 @@ function canAddRoadSegment(feature) {
   return true;
 }
 
+function pushPriority(queue, entry) {
+  let index = queue.push(entry) - 1;
+  while (index > 0) {
+    const parentIndex = Math.floor((index - 1) / 2);
+    if (queue[parentIndex].distance <= entry.distance) break;
+    queue[index] = queue[parentIndex];
+    index = parentIndex;
+  }
+  queue[index] = entry;
+}
+
+function popPriority(queue) {
+  const first = queue[0];
+  const last = queue.pop();
+  if (queue.length > 0) {
+    let index = 0;
+    while (true) {
+      const left = index * 2 + 1;
+      const right = left + 1;
+      if (left >= queue.length) break;
+      const child = right < queue.length && queue[right].distance < queue[left].distance
+        ? right
+        : left;
+      if (queue[child].distance >= last.distance) break;
+      queue[index] = queue[child];
+      index = child;
+    }
+    queue[index] = last;
+  }
+  return first;
+}
+
+function findShortestConnectionPath(targetFeature) {
+  const selectedDegrees = selectedNodeDegrees();
+  const selectedRoadNodeSet = selectedRoadNodes();
+  const startNodes = currentMode === "loop"
+    ? [...selectedDegrees].filter(([, degree]) => degree === 1).map(([nodeId]) => nodeId)
+    : [...selectedRoadNodeSet];
+  const startNodeSet = new Set(startNodes.filter((nodeId) => roadEdgesByNode.has(nodeId)));
+  if (startNodeSet.size === 0) return null;
+
+  const targetNodes = new Set([
+    targetFeature.properties.startNode,
+    targetFeature.properties.endNode
+  ]);
+  const distances = new Map();
+  const previous = new Map();
+  const queue = [];
+  startNodeSet.forEach((nodeId) => {
+    distances.set(nodeId, 0);
+    pushPriority(queue, { nodeId, distance: 0 });
+  });
+
+  let destination = null;
+  while (queue.length > 0) {
+    const current = popPriority(queue);
+    if (current.distance !== distances.get(current.nodeId)) continue;
+    if (targetNodes.has(current.nodeId)) {
+      destination = current.nodeId;
+      break;
+    }
+
+    const adjacentEdges = roadEdgesByNode.get(current.nodeId) || [];
+    adjacentEdges.forEach((edge) => {
+      if (edge.id === targetFeature.id ||
+          selectedEdgeIds.has(edge.id) ||
+          !isRoadAccessibleByBicycle(edge)) return;
+
+      const { startNode, endNode } = edge.properties;
+      const nextNode = startNode === current.nodeId
+        ? endNode
+        : endNode === current.nodeId
+          ? startNode
+          : null;
+      if (!nextNode) return;
+      if (currentMode === "loop" && selectedDegrees.has(nextNode)) return;
+
+      const distance = current.distance + lineLengthMeters(edge.geometry.coordinates);
+      if (distance >= (distances.get(nextNode) ?? Infinity)) return;
+      distances.set(nextNode, distance);
+      previous.set(nextNode, { nodeId: current.nodeId, edge });
+      pushPriority(queue, { nodeId: nextNode, distance });
+    });
+  }
+
+  if (!destination) return null;
+  const path = [];
+  let nodeId = destination;
+  while (!startNodeSet.has(nodeId)) {
+    const step = previous.get(nodeId);
+    if (!step) return null;
+    path.push(step.edge);
+    nodeId = step.nodeId;
+  }
+  return path.reverse();
+}
+
 function addRoadSegment(feature) {
-  if (!canAddRoadSegment(feature)) return;
-  selectedEdges.push(feature);
-  selectedEdgeIds.add(feature.id);
+  if (!isRoadAccessibleByBicycle(feature) || selectedEdges.length >= MAX_SELECTED_SEGMENTS) {
+    canAddRoadSegment(feature);
+    return;
+  }
+
+  const selectedNodes = selectedRoadNodes();
+  const connectsDirectly = selectedEdges.length === 0 ||
+    selectedNodes.has(feature.properties.startNode) ||
+    selectedNodes.has(feature.properties.endNode);
+  const connectionPath = connectsDirectly ? [] : findShortestConnectionPath(feature);
+  if (connectionPath === null) {
+    showToast("No loaded cycling route connects this road to your selection. Load roads in the connecting area and try again.");
+    return;
+  }
+
+  const additions = [...connectionPath, feature];
+  if (selectedEdges.length + additions.length > MAX_SELECTED_SEGMENTS) {
+    showToast(`Connecting this road would exceed the ${MAX_SELECTED_SEGMENTS}-segment preview limit.`);
+    return;
+  }
+
+  const originalCount = selectedEdges.length;
+  for (const edge of additions) {
+    if (!canAddRoadSegment(edge)) {
+      while (selectedEdges.length > originalCount) {
+        selectedEdgeIds.delete(selectedEdges.pop().id);
+      }
+      updateSelection();
+      return;
+    }
+    selectedEdges.push(edge);
+    selectedEdgeIds.add(edge.id);
+  }
   updateSelection();
 
   const roadName = feature.properties.name || feature.properties.ref || feature.properties.highway;
-  setRoadStatus(`${selectedEdges.length} road segment${selectedEdges.length === 1 ? "" : "s"} selected. Add a connected road or export the route.`);
-  showToast(`Added ${roadName}.`);
+  setRoadStatus(`${selectedEdges.length} road segments selected.${connectionPath.length ? ` ${connectionPath.length} connecting segment${connectionPath.length === 1 ? "" : "s"} added by shortest path.` : " Add another road or export the route."}`);
+  showToast(connectionPath.length
+    ? `Auto-connected ${connectionPath.length} road segment${connectionPath.length === 1 ? "" : "s"}. Added ${roadName}.`
+    : `Added ${roadName}.`);
 }
 
 function clearSelection() {
@@ -510,10 +657,10 @@ function updateSelection() {
   elements.summaryDescription.textContent = selectedEdges.length
     ? currentMode === "loop"
       ? loopClosed
-        ? "Closed circuit selected. Add more roads or export; loading another map view keeps this selection."
-        : "Keep selecting connected roads until the circuit closes. Pan and load more roads to extend it."
-      : "Connected roads selected. Load another map view to extend the network and reveal more junction choices."
-    : "Load roads in the map, then select connected segments.";
+        ? "Closed circuit selected. Add another road or export; loading more map views keeps this selection."
+        : "Click the next route stretch; the shortest loaded connectors are added automatically. Load more map views if needed."
+      : "Click any loaded road to extend the network by the shortest available path. Load more views to reveal junction choices."
+    : "Load roads, select route anchors, and the shortest loaded connector will be added automatically.";
   elements.mapCaption.textContent = selectedEdges.length
     ? `${selectedEdges.length} SELECTED ROAD${selectedEdges.length === 1 ? "" : "S"}`
     : "SELECT CONNECTED ROADS";
@@ -571,7 +718,7 @@ function scheduleElevationUpdate() {
   }
 
   elements.elevationTitle.textContent = "CHECKING CZECH DMR 5G";
-  elements.elevationMessage.textContent = "Checking ČÚZK’s 2 m DMR 5G where covered. Other points use the clearly warned global 90 m Copernicus DEM fallback.";
+  elements.elevationMessage.textContent = "Checking ČÚZK’s 2 m DMR 5G in Czechia, then 30 m Copernicus GLO-30 tiles, with 90 m GLO-90 only where GLO-30 is unavailable.";
   elevationTimer = window.setTimeout(loadElevationForSelection, 450);
 }
 
@@ -675,6 +822,119 @@ async function fetchDmr5gSamples(samples, signal) {
       }
       : null;
   });
+}
+
+function formatTileCoordinate(value, positiveHemisphere, negativeHemisphere, digits) {
+  const degree = Math.floor(value);
+  const hemisphere = degree < 0 ? negativeHemisphere : positiveHemisphere;
+  return `${hemisphere}${String(Math.abs(degree)).padStart(digits, "0")}_00`;
+}
+
+function copernicusTileName(sample) {
+  const longitude = sample.longitude === 180 ? -180 : sample.longitude;
+  return `${formatTileCoordinate(sample.latitude, "N", "S", 2)}_${formatTileCoordinate(longitude, "E", "W", 3)}`;
+}
+
+async function getGlo30Image(tileName, signal) {
+  if (!window.GeoTIFF || typeof window.GeoTIFF.fromUrl !== "function") {
+    throw new Error("The GeoTIFF reader did not load.");
+  }
+
+  let tilePromise = glo30TileCache.get(tileName);
+  if (!tilePromise) {
+    tilePromise = window.GeoTIFF.fromUrl(`${GLO30_TILE_API}${tileName}`, { cache: true }, signal)
+      .then((tiff) => tiff.getImage());
+  } else {
+    glo30TileCache.delete(tileName);
+  }
+  glo30TileCache.set(tileName, tilePromise);
+  while (glo30TileCache.size > MAX_GLO30_TILES_CACHED) {
+    glo30TileCache.delete(glo30TileCache.keys().next().value);
+  }
+
+  try {
+    return await tilePromise;
+  } catch (error) {
+    if (glo30TileCache.get(tileName) === tilePromise) glo30TileCache.delete(tileName);
+    throw error;
+  }
+}
+
+function copernicusPixel(image, sample) {
+  const [west, south, east, north] = image.getBoundingBox();
+  if (sample.longitude < west || sample.longitude > east ||
+      sample.latitude < south || sample.latitude > north) return null;
+
+  return {
+    x: Math.max(0, Math.min(image.getWidth() - 1, Math.floor(
+      (sample.longitude - west) / (east - west) * image.getWidth()
+    ))),
+    y: Math.max(0, Math.min(image.getHeight() - 1, Math.floor(
+      (north - sample.latitude) / (north - south) * image.getHeight()
+    )))
+  };
+}
+
+async function fetchGlo30Samples(samples, signal) {
+  const tileGroups = new Map();
+  samples.forEach((sample) => {
+    const tileName = copernicusTileName(sample);
+    const group = tileGroups.get(tileName) || [];
+    group.push(sample);
+    tileGroups.set(tileName, group);
+  });
+
+  const resultsByKey = new Map();
+  const failures = [];
+  for (const [tileName, tileSamples] of tileGroups) {
+    try {
+      const image = await getGlo30Image(tileName, signal);
+      const blockWidth = image.getTileWidth();
+      const blockHeight = image.getTileHeight();
+      const blocks = new Map();
+
+      tileSamples.forEach((sample) => {
+        const pixel = copernicusPixel(image, sample);
+        if (!pixel) return;
+        const blockX = Math.floor(pixel.x / blockWidth) * blockWidth;
+        const blockY = Math.floor(pixel.y / blockHeight) * blockHeight;
+        const blockKey = `${blockX}:${blockY}`;
+        const block = blocks.get(blockKey) || { x: blockX, y: blockY, points: [] };
+        block.points.push({ sample, pixel });
+        blocks.set(blockKey, block);
+      });
+
+      for (const block of blocks.values()) {
+        const right = Math.min(image.getWidth(), block.x + blockWidth);
+        const bottom = Math.min(image.getHeight(), block.y + blockHeight);
+        const rasters = await image.readRasters({
+          window: [block.x, block.y, right, bottom],
+          samples: [0],
+          signal
+        });
+        const values = rasters[0];
+        const windowWidth = right - block.x;
+        block.points.forEach(({ sample, pixel }) => {
+          const elevationMeters = Number(values[(pixel.y - block.y) * windowWidth + pixel.x - block.x]);
+          if (!Number.isFinite(elevationMeters) || elevationMeters < -1000 || elevationMeters > 10000) return;
+          resultsByKey.set(sample.key, {
+            key: sample.key,
+            elevationMeters,
+            sourceKey: "glo30",
+            ...ELEVATION_SOURCES.glo30
+          });
+        });
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      failures.push({ tileName, message: error.message });
+    }
+  }
+
+  return {
+    results: samples.map((sample) => resultsByKey.get(sample.key) || null),
+    failures
+  };
 }
 
 async function fetchGlo90Samples(samples, signal) {
@@ -807,16 +1067,24 @@ async function loadElevationForSelection() {
       }
     }
 
-    const fallbackSamples = samples.filter((sample) => !elevationCache.has(sample.key));
-    let fallbackFailure = null;
-    for (let index = 0; index < fallbackSamples.length; index += 100) {
-      const batch = fallbackSamples.slice(index, index + 100);
+    const glo30Candidates = samples.filter((sample) => !elevationCache.has(sample.key));
+    const glo30Result = glo30Candidates.length
+      ? await fetchGlo30Samples(glo30Candidates, controller.signal)
+      : { results: [], failures: [] };
+    glo30Result.results.forEach((result) => {
+      if (result) elevationCache.set(result.key, result);
+    });
+
+    const glo90Candidates = samples.filter((sample) => !elevationCache.has(sample.key));
+    let glo90Failure = null;
+    for (let index = 0; index < glo90Candidates.length; index += 100) {
+      const batch = glo90Candidates.slice(index, index + 100);
       try {
         const results = await fetchGlo90Samples(batch, controller.signal);
         results.forEach((result) => elevationCache.set(result.key, result));
       } catch (error) {
         if (controller.signal.aborted) throw error;
-        fallbackFailure = error.message;
+        glo90Failure = error.message;
         break;
       }
     }
@@ -833,28 +1101,38 @@ async function loadElevationForSelection() {
     const ascentMeters = validProfiles.reduce((total, profile) => total + profile.estimatedAscentMeters, 0);
 
     const dmrCount = samplesWithElevation.filter((sample) => sample.elevation && sample.elevation.sourceKey === "dmr5g").length;
+    const glo30Count = samplesWithElevation.filter((sample) => sample.elevation && sample.elevation.sourceKey === "glo30").length;
     const glo90Count = samplesWithElevation.filter((sample) => sample.elevation && sample.elevation.sourceKey === "glo90").length;
-    const unavailableCount = samples.length - dmrCount - glo90Count;
+    const unavailableCount = samples.length - dmrCount - glo30Count - glo90Count;
     const providers = [...new Set(samplesWithElevation
       .filter((sample) => sample.elevation)
       .map((sample) => sample.elevation.sourceKey))]
       .map((sourceKey) => ELEVATION_SOURCES[sourceKey]);
-    const quality = dmrCount > 0 && glo90Count === 0 && unavailableCount === 0
-      ? "high-resolution"
-      : dmrCount > 0
-        ? "mixed"
-        : glo90Count > 0
-          ? "low-resolution"
-          : "unavailable";
+    let quality = "unavailable";
+    if (dmrCount > 0 && glo30Count === 0 && glo90Count === 0 && unavailableCount === 0) {
+      quality = "high-resolution";
+    } else if (glo30Count > 0 && dmrCount === 0 && glo90Count === 0 && unavailableCount === 0) {
+      quality = "medium-resolution";
+    } else if (dmrCount > 0 || glo30Count > 0) {
+      quality = "mixed";
+    } else if (glo90Count > 0) {
+      quality = "low-resolution";
+    }
     const warnings = [];
+    if (glo30Count > 0) {
+      warnings.push("GLO-30 is a 30 m surface model that includes vegetation and buildings, not bare-earth terrain.");
+    }
     if (glo90Count > 0) {
-      warnings.push("Copernicus GLO-90 is 90 m and may smooth or misplace gradients.");
+      warnings.push("GLO-90 is a 90 m surface model, not bare-earth terrain; it can substantially smooth road gradients and is only a rough estimate, especially outside flat terrain.");
+    }
+    if (glo30Result.failures.length > 0) {
+      warnings.push(`GLO-30 was unavailable for ${glo30Result.failures.length} tile${glo30Result.failures.length === 1 ? "" : "s"}; affected points use GLO-90 where available.`);
     }
     if (unavailableCount > 0) {
       warnings.push(`${unavailableCount} elevation points remain unavailable.`);
     }
     if (dmrFailure) warnings.push(`ČÚZK DMR 5G lookup failed: ${dmrFailure}`);
-    if (fallbackFailure) warnings.push(`Open-Meteo GLO-90 lookup failed: ${fallbackFailure}`);
+    if (glo90Failure) warnings.push(`Open-Meteo GLO-90 lookup failed: ${glo90Failure}`);
 
     elevationReport = {
       signature,
@@ -877,11 +1155,14 @@ async function loadElevationForSelection() {
       elements.elevationTitle.textContent = "HIGH-RES · ČÚZK DMR 5G";
       elements.elevationMessage.textContent = `${dmrCount} points sampled at about 50 m spacing from ČÚZK DMR 5G (2 m, Bpv; CC BY 4.0). The source reports height error of 0.18 m on open terrain and 0.3 m in forest; laser data dates from 2009-2013.`;
     } else if (quality === "mixed") {
-      elements.elevationTitle.textContent = "MIXED · DMR 5G + GLO-90";
-      elements.elevationMessage.textContent = `${dmrCount} points use ČÚZK DMR 5G (2 m); ${glo90Count} use Copernicus GLO-90 (90 m) via Open-Meteo. Ascent omits transitions between different sources. ${warnings.join(" ")}`;
+      elements.elevationTitle.textContent = "MIXED · MULTIPLE SOURCES";
+      elements.elevationMessage.textContent = `${dmrCount} points use ČÚZK DMR 5G (2 m), ${glo30Count} use Copernicus GLO-30 (30 m), and ${glo90Count} use GLO-90 (90 m). Ascent omits transitions between different sources. ${warnings.join(" ")}`;
+    } else if (quality === "medium-resolution") {
+      elements.elevationTitle.textContent = "30 M · COPERNICUS GLO-30";
+      elements.elevationMessage.textContent = `${glo30Count} points use Copernicus GLO-30 Public (30 m) at about 50 m sample spacing. It is a surface model, not bare-earth terrain; road gradients may still be inaccurate. ${warnings.join(" ")}`;
     } else if (quality === "low-resolution") {
-      elements.elevationTitle.textContent = "LOW-RES · OPEN-METEO";
-      elements.elevationMessage.textContent = `${glo90Count} points use Copernicus DEM GLO-90 (90 m) via Open-Meteo, sampled at about 100 m spacing. Estimated ascent: ${validProfileCount ? `${Math.round(ascentMeters).toLocaleString()} m` : "unavailable"}. ${warnings.join(" ")}`;
+      elements.elevationTitle.textContent = "LOW-RES · COPERNICUS GLO-90";
+      elements.elevationMessage.textContent = `${glo90Count} points use Copernicus GLO-90 (90 m) via Open-Meteo, sampled at about 50 m spacing. Estimated ascent: ${validProfileCount ? `${Math.round(ascentMeters).toLocaleString()} m` : "unavailable"}. ${warnings.join(" ")}`;
     } else {
       elements.elevationTitle.textContent = "ELEVATION UNAVAILABLE";
       elements.elevationMessage.textContent = `No elevation samples could be loaded. Roads can still be exported, but gradients are unknown. ${warnings.join(" ")}`;
@@ -1014,14 +1295,14 @@ function createCoverageRequest() {
     region: selectedRegionBounds(),
     selectedRoadSegments: selectedEdges.length,
     roadsRetrievedAt,
-    currentFallback: "Copernicus DEM GLO-90 via Open-Meteo (90 m)",
+    currentFallback: "Copernicus GLO-30 Public (30 m) where tiles are available, otherwise GLO-90 (90 m)",
     currentElevationQuality: elevationReport && elevationReport.signature === selectionSignature()
       ? elevationReport.quality
       : "not-loaded",
     currentElevationSources: elevationReport && elevationReport.signature === selectionSignature()
       ? elevationReport.providers.map((source) => source.dataset)
       : [],
-    requestedData: "Higher-resolution bare-earth elevation than the current source, or regional coverage where only GLO-90 is available; assess Czech DMR 5G where applicable.",
+    requestedData: "Higher-resolution bare-earth elevation than the current source, or regional coverage where only Copernicus GLO-90 is available; assess Czech DMR 5G where applicable.",
     note: "Prepared locally by the AnyRoad preview. Attach this file to a support ticket; it is not submitted automatically."
   };
 }
